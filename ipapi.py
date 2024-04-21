@@ -1,66 +1,146 @@
 #!/usr/bin/env python3
 
-from argparse import ArgumentParser
-from dataclasses import dataclass
+from argparse import ArgumentParser, Namespace
+from functools import lru_cache
+from sys import stderr
+from pathlib import Path
+from time import time
+from zlib import decompress
+from re import compile
+from urllib.parse import unquote
+from hilbertcurve.hilbertcurve import HilbertCurve
+from cachetools import TTLCache
+from ipaddress import IPv4Network
 from dns.resolver import resolve_address, NXDOMAIN, NoAnswer, LifetimeTimeout, NoNameservers
 from dns.exception import SyntaxError
-from uvicorn import run
-from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.middleware.cors import CORSMiddleware
-from slowapi.errors import RateLimitExceeded
-from slowapi import Limiter, _rate_limit_exceeded_handler
-from slowapi.util import get_remote_address
 
-limiter = Limiter(key_func=get_remote_address)
-app = FastAPI()
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-app.state.limiter = limiter
-app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
-
-limit = "1/second"
-
-@app.get("/api/rdns/{ip}")
-@limiter.limit(lambda: limit)
-async def get_rdns(ip: str, request: Request, response: Response):
-    try:
-        answer = resolve_address(ip, search = True)
-    except SyntaxError:
-        raise HTTPException(status_code=400, detail="Invalid IP address")
-    except (NXDOMAIN, NoAnswer):
-        raise HTTPException(status_code=404, detail="No rDNS information found for IP")
-    except LifetimeTimeout:
-        raise HTTPException(status_code=504, detail="Request for rDNS information timed out")
-    except NoNameservers:
-        raise HTTPException(status_code=503, detail="No nameservers currently available to fulfil request")
-    except:
-        raise HTTPException(status_code=500, detail="Unexpected error occurred")
-    response.headers["Cache-Control"] = f"max-age={answer.rrset.ttl}"
-    return { "ip": ip, "rdns": str(answer[0]).rstrip(".") }
-
-@dataclass
-class IpApiArgs:
-    address: str
-    port: int
-    limit: str
+parser = ArgumentParser("ipmap")
+parser.add_argument("-a", "--address", default = "127.0.0.1", help = "the address to use for the api (default: %(default)s)")
+parser.add_argument("-p", "--port", default = 8000, type = int, help = "the port to use for the api (default: %(default)s)")
+parser.add_argument("--processes", default = 1, type = int, help = "the number of processes to use for the api (default: %(default)s)")
+parser.add_argument("--workers", default = 1, type = int, help = "the number of workers to use for the api (default: %(default)s)")
+parser.add_argument("--log-level", default = "INFO", help = "the log level use for the api (default: %(default)s)")
+parser.add_argument("-l", "--limit", default = 3600, type = int, help = "the number of requests per hour to limit usage of the api to (default: %(default)s)")
+parser.add_argument("-r", "--raws", help = "the path containing raw tile data (default: %(default)s)")
+parser.add_argument("-t", "--tile-size", default = 256, type = int, help = "the tile size to use (default: %(default)s)")
+parser.add_argument("-c", "--cache-size", default = 4096, type = int, help = "the number of tiles to keep in the cache (default: %(default)s)")
+parser.add_argument("-v", "--variants", default = "density,rtt", help = "the variants to return data for (default: %(default)s)")
+args = parser.parse_args()
 
 def parse_list_arg(arg: str):
     return [x.strip().lower() for x in arg.split(",") if x.strip()]
 
-def main():
-    global limit
-    parser = ArgumentParser("ipmap")
-    parser.add_argument("-a", "--address", default = "127.0.0.1", help = "the address to use for the api (default: %(default)s)")
-    parser.add_argument("-p", "--port", default = 8000, type = int, help = "the port to use for the api (default: %(default)s)")
-    parser.add_argument("-l", "--limit", default = limit, help = "the rate limit for the api (default: %(default)s)")
-    args = parser.parse_args(namespace = IpApiArgs)
-    limit = args.limit
-    run(app, host=args.address, port=args.port)
+from robyn import Robyn, Request, Response, ALLOW_CORS, jsonify
 
-if __name__ == "__main__":
-    main()
+app = Robyn(__file__, Namespace(**{
+    "processes": args.processes,
+    "workers": args.workers,
+    "dev": False,
+    "create": False,
+    "docs": False,
+    "open_browser": False,
+    "version": False,
+    "compile_rust_path": None,
+    "create_rust_file": None,
+    "log_level": args.log_level,
+}))
+
+ALLOW_CORS(app, origins = ["*"])
+
+def response(body: dict, status_code = 200, headers: dict = {}):
+    return Response(status_code, headers, jsonify(body))
+
+def error_response(message: str, status_code: int, headers: dict = {}):
+    return response({ "detail": message }, status_code, headers)
+
+limit = int(args.limit)
+limit_ttl = 3600
+ttl_cache = TTLCache(maxsize = 1024, ttl = limit_ttl)
+
+@app.before_request()
+def middleware(request: Request):
+    if request.ip_addr:
+        current_timestamp = int(time())
+        timestamps = [t for t in ttl_cache.get(request.ip_addr, default = []) if t > current_timestamp - limit_ttl] + [current_timestamp]
+        ttl_cache[request.ip_addr] = timestamps
+        if len(timestamps) > limit:
+            return error_response("Rate limit exceeded!", 429)
+    return request
+
+@app.get("/api/rdns/:ip")
+def get_rdns(request: Request):
+    ip = unquote(request.path_params["ip"])
+    try:
+        answer = resolve_address(ip, search = True)
+    except SyntaxError:
+        return error_response("Invalid IP address", 400)
+    except (NXDOMAIN, NoAnswer):
+        return error_response("No rDNS information found for IP", 404)
+    except LifetimeTimeout:
+        return error_response("Request for rDNS information timed out", 504)
+    except NoNameservers:
+        return error_response("No nameservers currently available to fulfil request", 503)
+    except Exception as e:
+        print(e, file = stderr)
+        return error_response("Unexpected error occurred", 500)
+    return response({ "ip": ip, "rdns": str(answer[0]).rstrip(".") }, headers = { "Cache-Control": f"max-age={answer.rrset.ttl}" })
+
+if args.raws:
+    raws_path = Path(args.raws)
+    tile_size = int(args.tile_size)
+    variants = parse_list_arg(args.variants)
+    variants_set = set(variants)
+    date_pattern = compile(r"^[0-9]{8}$")
+    data_bytes = 4
+    
+    @lru_cache(args.cache_size)
+    def get_raw_data(path: Path):
+        print(f"reading file '{path}'...")
+        return decompress(path.read_bytes())
+    
+    @app.get("/api/scandata/:date/:variant/tile/:z/:y/:x")
+    def get_info_tile(request: Request):
+        date = unquote(request.path_params["date"])
+        if date_pattern.match(date) is None:
+            return error_response("Invalid date provided", 400)
+        variant = unquote(request.path_params["variant"])
+        if variant not in variants_set:
+            return error_response("Invalid variant provided", 400)
+        z = int(unquote(request.path_params["z"]))
+        if z < 0:
+            return error_response("Invalid z value provided", 400)
+        y = int(unquote(request.path_params["y"]))
+        if y < 0:
+            return error_response("Invalid y value provided", 400)
+        x = int(unquote(request.path_params["x"]))
+        if x < 0:
+            return error_response("Invalid x value provided", 400)
+        y_tile, y_off = divmod(y, tile_size)
+        x_tile, x_off = divmod(x, tile_size)
+        off = y_off * tile_size * data_bytes + x_off * data_bytes
+        path = raws_path / date / variant / f"{z}" / f"{y_tile}" / f"{x_tile}.bin"
+        try:
+            value = int.from_bytes(get_raw_data(path)[off : off + data_bytes], "little")
+        except FileNotFoundError:
+            return error_response("Requested data not found", 404)
+        except Exception as e:
+            print(e, file = stderr)
+            return error_response("Unexpected error occurred", 500)
+        return response({ variant: value }, headers = { "Cache-Control": "max-age=31536000" })
+    
+    @app.get("/api/scandata/:date/:variant/range/:range")
+    def get_info_range(request: Request):
+        try:
+            range = IPv4Network(unquote(request.path_params["range"]), strict = False)
+        except:
+            return error_response("Invalid IPv4 range", 400)
+        if range.prefixlen < 16:
+            return error_response("Prefix length of IPv4 range must be 16 or above", 400)
+        x, y = HilbertCurve(range.prefixlen // 2, 2).point_from_distance(int(range.network_address) // (1 << (32 - range.prefixlen)))
+        z = (range.prefixlen - 16) // 2
+        request.path_params["x"] = str(x)
+        request.path_params["y"] = str(y)
+        request.path_params["z"] = str(z)
+        return get_info_tile(request)
+
+app.start(host = args.address, port = args.port)

@@ -8,10 +8,10 @@ readme = "README.md"
 
 [tool.poetry.dependencies]
 python = "^3.11"
-fastapi = "^0.110.1"
-slowapi = "^0.1.9"
-uvicorn = "^0.29.0"
 dnspython = "^2.6.1"
+hilbertcurve = "^2.0.5"
+robyn = "^0.54.1"
+cachetools = "^5.3.3"
 
 
 [build-system]
