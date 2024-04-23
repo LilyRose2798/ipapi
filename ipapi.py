@@ -9,7 +9,6 @@ from zlib import decompress
 from re import compile
 from urllib.parse import unquote
 from hilbertcurve.hilbertcurve import HilbertCurve
-from cachetools import TTLCache
 from ipaddress import IPv4Network
 from dns.resolver import resolve_address, NXDOMAIN, NoAnswer, LifetimeTimeout, NoNameservers
 from dns.exception import SyntaxError
@@ -56,13 +55,13 @@ def error_response(message: str, status_code: int, headers: dict = {}):
 
 limit = int(args.limit)
 limit_ttl = 3600
-ttl_cache = TTLCache(maxsize = 1024, ttl = limit_ttl)
+ttl_cache: dict[str, list[int]] = dict()
 
 @app.before_request()
 def middleware(request: Request):
     if request.ip_addr:
         current_timestamp = int(time())
-        timestamps = [t for t in ttl_cache.get(request.ip_addr, default = []) if t > current_timestamp - limit_ttl] + [current_timestamp]
+        timestamps = [t for t in ttl_cache.get(request.ip_addr, []) if t > current_timestamp - limit_ttl] + [current_timestamp]
         ttl_cache[request.ip_addr] = timestamps
         if len(timestamps) > limit:
             return error_response("Rate limit exceeded!", 429)
